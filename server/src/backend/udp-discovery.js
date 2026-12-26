@@ -1,7 +1,10 @@
 ﻿const log = require('electron-log');
+const networkUtils = require('./utils/network');
+
+const DEFAULT_BEACON_INTERVAL_MS = Number(process.env.AD_SERVER_BEACON_INTERVAL_MS || 5000);
 
 function registerUdpDiscovery(server, options) {
-  const { httpPort, wsPort } = options;
+  const { httpPort, wsPort, udpPort = 8888, beaconIntervalMs = DEFAULT_BEACON_INTERVAL_MS } = options;
 
   server.udpSocket.on('message', (msg, rinfo) => {
     try {
@@ -57,6 +60,43 @@ function registerUdpDiscovery(server, options) {
   server.udpSocket.on('error', (error) => {
     log.error('UDP socket error', error);
   });
+
+  const sendBeacon = () => {
+    try {
+      const targets = networkUtils.getBroadcastTargets();
+      const serverIp = server.getPreferredServerIp();
+      const payload = Buffer.from(
+        JSON.stringify({
+          type: 'SERVER_ANNOUNCE',
+          serverIp,
+          httpPort,
+          wsPort,
+          serverTime: new Date().toISOString(),
+        })
+      );
+      for (const target of targets) {
+        server.udpSocket.send(payload, udpPort, target, (error) => {
+          if (error) {
+            log.debug?.('UDP beacon send failed', { target, message: error.message });
+          }
+        });
+      }
+    } catch (_error) {
+      // Best-effort beacon.
+    }
+  };
+
+  let beaconTimer = null;
+  if (beaconIntervalMs > 0) {
+    beaconTimer = setInterval(sendBeacon, beaconIntervalMs);
+  }
+
+  return () => {
+    if (beaconTimer) {
+      clearInterval(beaconTimer);
+      beaconTimer = null;
+    }
+  };
 }
 
 module.exports = registerUdpDiscovery;

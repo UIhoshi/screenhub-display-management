@@ -51,10 +51,18 @@ function writeBootstrapCrash(error) {
 let createMediaManager;
 let createAutoLaunchManager;
 let createUpdater;
+let configStoreMod;
+let systemMonitorMod;
+let createClientDiagnostics;
+let createProcessGuard;
 try {
   ({ createMediaManager } = require('./media-manager'));
   ({ createAutoLaunchManager } = require('./services/auto-launch'));
   ({ createUpdater } = require('./services/updater'));
+  configStoreMod = require('./services/config-store');
+  systemMonitorMod = require('./services/system-monitor');
+  createClientDiagnostics = require('./services/diagnostics');
+  createProcessGuard = require('./services/process-guard');
 } catch (error) {
   writeBootstrapCrash(error);
   throw error;
@@ -102,29 +110,28 @@ let maintenanceTimer = null;
 let pendingPairingCode = null;
 let gpuStatus = null;
 let pendingStatusReports = [];
-let previousCpuSnapshot = null;
 let playlistApplyToken = 0;
 let activeDownloads = {};
 let currentPlaylistSyncId = null;
 let lastCommandContext = null;
-let clientLogDir = null;
-let diagnosticsSnapshotPath = null;
-let lastDiagnosticsWriteAt = 0;
 let lastStatusSnapshot = {};
 let latestDiagnosticsExportPath = null;
-let diskSnapshotLoadedAt = 0;
-let diskSnapshotInFlight = null;
-let latestDiskSnapshot = {
-  diskUsage: null,
-  storageDevices: [],
-};
 let networkProbeInFlight = false;
 let manualServerConfig = null;
 let fixedServerConfig = null;
 let connectionMode = 'auto-discovery';
 let lastConnectionProbe = null;
 
-const machineId = os.hostname();
+const clientConfigPath = path.join(app.getPath('userData'), 'client-config.json');
+const machineId = require('./services/config-store').resolveStableMachineId({
+  fs,
+  crypto,
+  os,
+  userDataPath: app.getPath('userData'),
+  clientConfigPath,
+  env: process.env,
+});
+let networkProbeBackoffMs = 30000;
 const cacheRoot = path.join(app.getPath('userData'), 'media-cache');
 const installerCacheRoot = path.join(app.getPath('userData'), 'installer-cache');
 const packagedRuntimeRoot = path.join(path.dirname(process.execPath), 'client');
@@ -139,99 +146,31 @@ let localMediaLibraryRoot = defaultMediaLibraryRoot;
 const pendingUpdateMarkerPath = path.join(app.getPath('userData'), 'pending-update.json');
 const releaseArchiveRoot = path.join(app.getPath('userData'), 'release-history');
 const installedReleaseManifestPath = path.join(app.getPath('userData'), 'installed-release.json');
-const clientConfigPath = path.join(app.getPath('userData'), 'client-config.json');
 const playbackSnapshotPath = path.join(app.getPath('userData'), 'last-playback.json');
 const controlRoot = path.join(runtimeRoot, 'control');
 const remoteStartTriggerPath = path.join(controlRoot, 'start-request.json');
 const remoteStartWatcherScriptPath = path.join(controlRoot, 'remote-start-watcher.ps1');
 
-function migrateLegacyRuntimeDirectory(legacyPath, nextPath) {
-  if (!app.isPackaged || legacyPath === nextPath || !fs.existsSync(legacyPath)) {
-    return;
-  }
-  try {
-    fs.mkdirSync(nextPath, { recursive: true });
-    fs.cpSync(legacyPath, nextPath, { recursive: true, force: true });
-  } catch (error) {
-    log.warn('Failed to migrate legacy runtime directory', {
-      legacyPath,
-      nextPath,
-      message: error?.message || String(error),
-    });
-  }
-}
+const processGuard = createProcessGuard({
+  fs,
+  path,
+  execFileSync,
+  app,
+  log,
+  writeBootstrapCrash,
+});
 
-function normalizeComparablePath(targetPath) {
-  return path.resolve(String(targetPath || '')).replace(/[\\/]+$/, '').toLowerCase();
-}
-
-function removeDirectoryIfExists(targetPath, label) {
-  if (!targetPath || !fs.existsSync(targetPath)) {
-    return false;
-  }
-  try {
-    fs.rmSync(targetPath, { recursive: true, force: true });
-    log.info(`Removed ${label}`, { targetPath });
-    return true;
-  } catch (error) {
-    log.warn(`Failed to remove ${label}`, {
-      targetPath,
-      message: error?.message || String(error),
-    });
-    return false;
-  }
-}
-
-function terminateConflictingClientProcessesSync() {
-  if (process.platform !== 'win32' || !app.isPackaged) {
-    return;
-  }
-  try {
-    const script = [
-      `$currentPid = ${process.pid}`,
-      "Get-CimInstance Win32_Process -Filter \"Name = 'AdvertisingScreenClient.exe'\" |",
-      "Where-Object { $_.ProcessId -ne $currentPid } |",
-      "ForEach-Object {",
-      "  try {",
-      "    Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop",
-      "    [PSCustomObject]@{ pid = $_.ProcessId; path = $_.ExecutablePath }",
-      "  } catch { }",
-      "} | ConvertTo-Json -Compress",
-    ].join(' ');
-    const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-    if (output) {
-      writeBootstrapCrash(`terminated conflicting client processes: ${output}`);
-    }
-  } catch (_error) {
-    // Startup self-heal must never block the main process lock acquisition.
-  }
-}
+const {
+  migrateLegacyRuntimeDirectory,
+  terminateConflictingClientProcessesSync,
+} = processGuard;
 
 function cleanupLegacyClientArtifactsOnStartup() {
-  if (process.platform !== 'win32' || !app.isPackaged) {
-    return;
-  }
-
-  cleanupAutoLaunchArtifacts().catch((error) => {
-    log.warn('Failed to clean auto launch artifacts during startup', {
-      message: error?.message || String(error),
-    });
+  return processGuard.cleanupLegacyClientArtifactsOnStartup({
+    cleanupAutoLaunchArtifacts,
+    legacyPackagedRuntimeRoot,
+    defaultPerUserInstallRoot,
   });
-
-  const currentExecDir = path.dirname(process.execPath);
-  const currentExecDirNormalized = normalizeComparablePath(currentExecDir);
-  const defaultInstallNormalized = normalizeComparablePath(defaultPerUserInstallRoot);
-
-  removeDirectoryIfExists(path.join(legacyPackagedRuntimeRoot, 'media-library'), 'legacy media-library directory');
-  removeDirectoryIfExists(path.join(legacyPackagedRuntimeRoot, 'media-staging'), 'legacy media-staging directory');
-  removeDirectoryIfExists(path.join(legacyPackagedRuntimeRoot, 'control'), 'legacy control directory');
-
-  if (currentExecDirNormalized !== defaultInstallNormalized) {
-    removeDirectoryIfExists(defaultPerUserInstallRoot, 'conflicting per-user installed client directory');
-  }
 }
 
 terminateConflictingClientProcessesSync();
@@ -249,198 +188,65 @@ app.on('second-instance', () => {
   }
 });
 
-function resolveWritableLogDir() {
-  const preferredDir = process.env.AD_LOG_DIR
-    ? path.resolve(process.env.AD_LOG_DIR)
-    : app.isPackaged
-      ? path.join(path.dirname(process.execPath), 'logs')
-      : path.join(__dirname, '..', 'logs');
-  const fallbackDir = path.join(app.getPath('userData'), 'logs');
-  const candidates = [preferredDir, fallbackDir];
+const systemMonitor = systemMonitorMod.createSystemMonitor({
+  path,
+  os,
+  execFile,
+  log,
+  getLocalMediaLibraryRoot: () => localMediaLibraryRoot,
+});
 
-  for (const candidate of candidates) {
-    try {
-      fs.mkdirSync(candidate, { recursive: true });
-      const probePath = path.join(candidate, '.write-test');
-      fs.writeFileSync(probePath, 'ok');
-      fs.rmSync(probePath, { force: true });
-      return candidate;
-    } catch (_error) {
-      continue;
-    }
-  }
+const {
+  calculateCpuPercent,
+  getCurrentStorageDrive,
+  refreshDiskSnapshot,
+  checkEnvironment,
+  checkEnvironmentDetailed,
+} = systemMonitor;
 
-  return fallbackDir;
-}
-
-function configureLogging() {
-  const logDir = resolveWritableLogDir();
-  log.transports.file.level = 'info';
-  log.transports.file.resolvePathFn = () => path.join(logDir, 'client-main.log');
-  log.transports.file.maxSize = LOG_MAX_SIZE_BYTES;
-  log.transports.file.format = '[{y}-{m}-{d} {h}:{i}:{s}] [{level}] {text}';
-  log.transports.console.format = '[{y}-{m}-{d} {h}:{i}:{s}] [{level}] {text}';
-  pruneLogFiles(logDir, 'client-main', LOG_RETENTION_COUNT);
-  clientLogDir = logDir;
-  diagnosticsSnapshotPath = path.join(logDir, 'client-diagnostics.json');
-  process.env.AD_ACTIVE_CLIENT_LOG_DIR = logDir;
-}
-
-function pruneLogFiles(logDir, baseName, keepCount) {
-  try {
-    const entries = fs.readdirSync(logDir, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.startsWith(baseName))
-      .map((entry) => {
-        const fullPath = path.join(logDir, entry.name);
-        const stats = fs.statSync(fullPath);
-        return { fullPath, mtimeMs: stats.mtimeMs };
-      })
-      .sort((left, right) => right.mtimeMs - left.mtimeMs);
-    for (const stale of entries.slice(Math.max(keepCount, 1))) {
-      fs.rmSync(stale.fullPath, { force: true });
-    }
-  } catch (_error) {
-    // Log pruning is best-effort.
-  }
-}
-
-function logUnhandledError(label, error) {
-  if (error instanceof Error) {
-    log.error(label, {
-      message: error.message,
-      stack: error.stack,
-      name: error.name,
-    });
-    return;
-  }
-
-  log.error(label, error);
-}
-
-function logStructured(label, payload = {}, level = 'info') {
-  const logger = typeof log[level] === 'function' ? log[level].bind(log) : log.info.bind(log);
-  logger(label, {
-    machineId,
-    ...payload,
-  });
-}
-
-function createTraceId(prefix = 'trace') {
-  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
-}
-
-function summarizePlaylistForLog(payload = {}) {
-  const items = Array.isArray(payload.items) ? payload.items : [];
-  return {
-    syncId: payload.syncId || null,
-    mode: payload.mode || 'loop',
-    applyStrategy: payload.applyStrategy || 'immediate',
-    itemCount: items.length,
-    items: items.slice(0, 10).map((item) => ({
-      type: item?.type || null,
-      path: item?.path || item?.fileName || null,
-      originalSrc: item?.originalSrc || item?.src || null,
-      durationMs: typeof item?.durationMs === 'number' ? item.durationMs : null,
-      folderPlayMode: item?.folderPlayMode || null,
-    })),
-  };
-}
-
-function logClientEvent(event, details = {}, level = 'info') {
-  logStructured(event, {
-    service: 'client',
-    event,
-    playlistSyncId: details.playlistSyncId || currentPlaylistSyncId || null,
-    commandId: details.commandId || lastCommandContext?.commandId || null,
-    ...details,
-  }, level);
-}
-
-function buildClientDiagnosticsSnapshot() {
-  return {
-    generatedAt: new Date().toISOString(),
-    machineId,
-    appVersion: app.getVersion(),
-    logDir: clientLogDir,
-    diagnosticsSnapshotPath,
+const diagnostics = createClientDiagnostics({
+  fs,
+  path,
+  crypto,
+  log,
+  app,
+  machineId,
+  baseDir: __dirname,
+  logMaxSizeBytes: LOG_MAX_SIZE_BYTES,
+  logRetentionCount: LOG_RETENTION_COUNT,
+  getRuntimeContext: () => ({
     currentPlaylistSyncId,
     serverInfo,
     pendingPairingCode,
     lastCommandContext,
-    playback: {
-      mode: currentPlaybackState.mode || null,
-      applyStrategy: currentPlaybackState.applyStrategy || null,
-      itemCount: Array.isArray(currentPlaybackState.items) ? currentPlaybackState.items.length : 0,
-      firstItems: Array.isArray(currentPlaybackState.items)
-        ? currentPlaybackState.items.slice(0, 10).map((item) => ({
-          type: item?.type || null,
-          src: item?.src || null,
-          originalSrc: item?.originalSrc || null,
-          path: item?.path || null,
-          durationMs: typeof item?.durationMs === 'number' ? item.durationMs : null,
-        }))
-        : [],
-    },
-    status: lastStatusSnapshot,
+    currentPlaybackState,
+    lastStatusSnapshot,
     activeDownloads,
-    runtime: {
-      localMediaLibraryRoot,
-      sharedMediaStagingRoot,
-      cacheRoot,
-      installerCacheRoot,
-      controlRoot,
-      isPackaged: app.isPackaged,
-    },
-    diskSnapshot: latestDiskSnapshot,
-  };
-}
+    localMediaLibraryRoot,
+    sharedMediaStagingRoot,
+    cacheRoot,
+    installerCacheRoot,
+    controlRoot,
+    latestDiskSnapshot: systemMonitor.getLatestDiskSnapshot(),
+  }),
+});
 
-function writeClientDiagnosticsSnapshot(reason = 'manual', force = false) {
-  if (!diagnosticsSnapshotPath) {
-    return null;
-  }
-  const now = Date.now();
-  if (!force && now - lastDiagnosticsWriteAt < 1000) {
-    return diagnosticsSnapshotPath;
-  }
-  const payload = {
-    reason,
-    ...buildClientDiagnosticsSnapshot(),
-  };
-  try {
-    fs.mkdirSync(path.dirname(diagnosticsSnapshotPath), { recursive: true });
-    fs.writeFileSync(diagnosticsSnapshotPath, JSON.stringify(payload, null, 2));
-    lastDiagnosticsWriteAt = now;
-    return diagnosticsSnapshotPath;
-  } catch (error) {
-    log.warn('Failed to write client diagnostics snapshot', {
-      reason,
-      message: error?.message || String(error),
-    });
-    return null;
-  }
-}
+const {
+  configureLogging,
+  logUnhandledError,
+  logStructured,
+  createTraceId,
+  summarizePlaylistForLog,
+  logClientEvent,
+  writeClientDiagnosticsSnapshot,
+} = diagnostics;
 
 function isPrivateLanIp(address) {
-  const parts = String(address || '').split('.').map((part) => Number(part));
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-    return false;
-  }
-
-  return (
-    parts[0] === 10 ||
-    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-    (parts[0] === 192 && parts[1] === 168)
-  );
+  return systemMonitorMod.isPrivateLanIp(address);
 }
 
 function resolvePreferredLocalIp() {
-  const candidates = Object.values(os.networkInterfaces())
-    .flat()
-    .filter((entry) => entry && entry.family === 'IPv4' && !entry.internal)
-    .map((entry) => entry.address);
-  const privateCandidate = candidates.find((address) => isPrivateLanIp(address));
-  return privateCandidate || candidates[0] || null;
+  return systemMonitorMod.resolvePreferredLocalIp(() => os.networkInterfaces());
 }
 
 function applyDiscoveredServer(nextServerInfo, source = 'unknown') {
@@ -458,6 +264,8 @@ function applyDiscoveredServer(nextServerInfo, source = 'unknown') {
   pendingPairingCode = nextServerInfo.pairingCode || null;
 
   clearTimeout(networkProbeTimer);
+  networkProbeBackoffMs = 30000;
+  configStore.saveLastKnownServer(serverInfo);
   sendStatus({
     discovery: source === 'active-http-probe' ? 'server-found-http' : 'server-found',
     approved,
@@ -508,82 +316,49 @@ function sanitizeDownloadStatus(status = {}) {
   };
 }
 
-function loadClientConfig() {
-  try {
-    if (!fs.existsSync(clientConfigPath)) {
-      return {};
-    }
-    return JSON.parse(fs.readFileSync(clientConfigPath, 'utf8')) || {};
-  } catch (_error) {
-    return {};
-  }
-}
+const configStore = configStoreMod.createConfigStore({
+  fs,
+  clientConfigPath,
+  defaultMediaLibraryRoot,
+});
 
-function saveClientConfig(config) {
-  fs.writeFileSync(clientConfigPath, JSON.stringify(config, null, 2));
-}
-
+const {
+  loadClientConfig,
+  saveClientConfig,
+  updateClientAutoStartConfig,
+  resolveMediaLibraryPath,
+} = configStore;
 
 function parseManualServerEndpoint(rawInput, source = 'manual') {
-  const raw = String(rawInput || '').trim();
-  if (!raw) {
-    return null;
-  }
-
-  const withProtocol = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
-  let parsed;
-  try {
-    parsed = new URL(withProtocol);
-  } catch (error) {
-    throw new Error(`Invalid server address: ${raw}`);
-  }
-
-  const protocol = String(parsed.protocol || '').toLowerCase();
-  if (!['http:', 'https:', 'ws:', 'wss:'].includes(protocol)) {
-    throw new Error(`Unsupported server address protocol: ${parsed.protocol}`);
-  }
-
-  const host = String(parsed.hostname || '').trim();
-  if (!host) {
-    throw new Error('Server address host is required');
-  }
-
-  const explicitPort = parsed.port ? Number(parsed.port) : null;
-  const httpPort = protocol === 'http:' || protocol === 'https:'
-    ? explicitPort || DEFAULT_HTTP_PORT
-    : Number(process.env.AD_SERVER_HTTP_PORT || DEFAULT_HTTP_PORT);
-  const wsPort = protocol === 'ws:' || protocol === 'wss:'
-    ? explicitPort || DEFAULT_WS_PORT
-    : Number(process.env.AD_SERVER_WS_PORT || DEFAULT_WS_PORT);
-
-  return {
-    source,
-    rawInput: raw,
-    host,
-    httpPort,
-    wsPort,
-    displayAddress: `${host}:${httpPort}`,
-  };
+  return configStoreMod.parseManualServerEndpoint(rawInput, source, {
+    httpPort: DEFAULT_HTTP_PORT,
+    wsPort: DEFAULT_WS_PORT,
+  });
 }
 
 function normalizeManualServerConfig(config = {}) {
-  const raw = String(config.manualServerAddress || '').trim();
-  if (!raw) {
-    return null;
-  }
-  return parseManualServerEndpoint(raw, 'manual-config');
+  return configStoreMod.normalizeManualServerConfig(config, {
+    httpPort: DEFAULT_HTTP_PORT,
+    wsPort: DEFAULT_WS_PORT,
+  });
 }
 
 function resolveFixedServerConfigFromEnv() {
-  const raw = String(process.env.AD_SERVER_FIXED_IP || process.env.AD_SERVER_HOST || '').trim();
-  if (!raw) {
-    return null;
-  }
-  return parseManualServerEndpoint(raw, process.env.AD_SERVER_FIXED_IP ? 'env-fixed-ip' : 'env-host');
+  return configStoreMod.resolveFixedServerConfigFromEnv(process.env, {
+    httpPort: DEFAULT_HTTP_PORT,
+    wsPort: DEFAULT_WS_PORT,
+  });
 }
 
 function resolveConfiguredServerEndpoint() {
   return fixedServerConfig || manualServerConfig || null;
+}
+
+function resolveConfiguredServerEndpoints() {
+  return configStoreMod.resolveConfiguredServerEndpoints(process.env, loadClientConfig(), {
+    httpPort: DEFAULT_HTTP_PORT,
+    wsPort: DEFAULT_WS_PORT,
+  });
 }
 
 function getConnectionStatusFields() {
@@ -595,17 +370,6 @@ function getConnectionStatusFields() {
     localIp: resolvePreferredLocalIp(),
     connectionProbe: lastConnectionProbe,
   };
-}
-
-function updateClientAutoStartConfig(enabled) {
-  const config = loadClientConfig();
-  config.autoStartConfig = {
-    hasAsked: true,
-    enabled: Boolean(enabled),
-    updatedAt: new Date().toISOString(),
-  };
-  saveClientConfig(config);
-  return config.autoStartConfig;
 }
 
 const {
@@ -631,14 +395,6 @@ const {
   baseDir: __dirname,
 });
 
-function resolveMediaLibraryPath(candidatePath) {
-  const raw = String(candidatePath || '').trim();
-  if (!raw) {
-    return defaultMediaLibraryRoot;
-  }
-  return path.resolve(raw);
-}
-
 function applyClientConfig(config = {}) {
   localMediaLibraryRoot = resolveMediaLibraryPath(config.mediaLibraryPath);
   fixedServerConfig = resolveFixedServerConfigFromEnv();
@@ -654,84 +410,9 @@ function persistMediaLibraryPath(nextPath) {
 }
 
 function migrateMediaLibraryPath(nextPath) {
-  const resolvedTargetPath = resolveMediaLibraryPath(nextPath);
-  const resolvedCurrentPath = resolveMediaLibraryPath(localMediaLibraryRoot);
-  if (resolvedTargetPath === resolvedCurrentPath) {
-    fs.mkdirSync(resolvedTargetPath, { recursive: true });
-    return resolvedTargetPath;
-  }
-
-  fs.mkdirSync(resolvedTargetPath, { recursive: true });
-  if (fs.existsSync(resolvedCurrentPath)) {
-    fs.cpSync(resolvedCurrentPath, resolvedTargetPath, { recursive: true, force: true });
-    const currentLower = resolvedCurrentPath.toLowerCase();
-    const targetLower = resolvedTargetPath.toLowerCase();
-    if (!targetLower.startsWith(`${currentLower}${path.sep}`) && !currentLower.startsWith(`${targetLower}${path.sep}`)) {
-      fs.rmSync(resolvedCurrentPath, { recursive: true, force: true });
-    }
-  }
-
-  persistMediaLibraryPath(resolvedTargetPath);
+  const resolvedTargetPath = configStore.migrateMediaLibraryPath(localMediaLibraryRoot, nextPath);
+  applyClientConfig(loadClientConfig());
   return resolvedTargetPath;
-}
-
-function getCurrentStorageDrive() {
-  const resolved = path.resolve(localMediaLibraryRoot);
-  return path.parse(resolved).root.replace(/[\\/]+$/, '').toUpperCase();
-}
-
-function refreshDiskSnapshot(force = false) {
-  const now = Date.now();
-  if (!force && latestDiskSnapshot.diskUsage && now - diskSnapshotLoadedAt < 30000) {
-    return Promise.resolve(latestDiskSnapshot);
-  }
-  if (diskSnapshotInFlight) {
-    return diskSnapshotInFlight;
-  }
-
-  const script = "$drives = Get-CimInstance Win32_LogicalDisk -Filter \"DriveType=3\" | Select-Object DeviceID, Size, FreeSpace; $drives | ConvertTo-Json -Compress";
-  diskSnapshotInFlight = new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], (error, stdout) => {
-      if (error) {
-        log.warn('Failed to refresh disk snapshot', error);
-        diskSnapshotInFlight = null;
-        resolve(latestDiskSnapshot);
-        return;
-      }
-
-      try {
-        const parsed = JSON.parse(stdout.trim() || '[]');
-        const items = Array.isArray(parsed) ? parsed : [parsed];
-        const storageDevices = items
-          .filter(Boolean)
-          .map((item) => {
-            const totalBytes = Number(item.Size || 0);
-            const freeBytes = Number(item.FreeSpace || 0);
-            const usedBytes = Math.max(0, totalBytes - freeBytes);
-            return {
-              drive: String(item.DeviceID || '').toUpperCase(),
-              totalBytes,
-              freeBytes,
-              usedBytes,
-              percent: totalBytes > 0 ? Number(((usedBytes / totalBytes) * 100).toFixed(1)) : null,
-            };
-          });
-        const currentDrive = getCurrentStorageDrive();
-        latestDiskSnapshot = {
-          diskUsage: storageDevices.find((item) => item.drive === currentDrive) || null,
-          storageDevices,
-        };
-        diskSnapshotLoadedAt = Date.now();
-      } catch (parseError) {
-        log.warn('Failed to parse disk snapshot', parseError);
-      }
-
-      diskSnapshotInFlight = null;
-      resolve(latestDiskSnapshot);
-    });
-  });
-
-  return diskSnapshotInFlight;
 }
 
 function reportDownloadStatus(scope, patch = {}) {
@@ -789,6 +470,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
@@ -830,47 +512,7 @@ function sendStatus(status) {
 }
 
 function calculateDirectoryUsage(directoryPath) {
-  if (!fs.existsSync(directoryPath)) {
-    return 0;
-  }
-
-  return fs.readdirSync(directoryPath, { withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .reduce((total, entry) => total + fs.statSync(path.join(directoryPath, entry.name)).size, 0);
-}
-
-function takeCpuSnapshot() {
-  return os.cpus().map((cpu) => ({ ...cpu.times }));
-}
-
-function calculateCpuPercent() {
-  const currentSnapshot = takeCpuSnapshot();
-  if (!previousCpuSnapshot) {
-    previousCpuSnapshot = currentSnapshot;
-    return null;
-  }
-
-  let idleDelta = 0;
-  let totalDelta = 0;
-  for (let index = 0; index < currentSnapshot.length; index += 1) {
-    const previous = previousCpuSnapshot[index];
-    const current = currentSnapshot[index];
-    if (!previous || !current) {
-      continue;
-    }
-
-    const previousTotal = Object.values(previous).reduce((sum, value) => sum + value, 0);
-    const currentTotal = Object.values(current).reduce((sum, value) => sum + value, 0);
-    idleDelta += current.idle - previous.idle;
-    totalDelta += currentTotal - previousTotal;
-  }
-
-  previousCpuSnapshot = currentSnapshot;
-  if (totalDelta <= 0) {
-    return null;
-  }
-
-  return Math.max(0, Math.min(100, Number((((totalDelta - idleDelta) / totalDelta) * 100).toFixed(1))));
+  return systemMonitorMod.calculateDirectoryUsage(fs, path, directoryPath);
 }
 
 async function reportHeartbeatStatus() {
@@ -955,21 +597,6 @@ function restorePlaybackSnapshot() {
   }
 }
 
-function checkEnvironment(softwareName) {
-  const safeName = String(softwareName || '').replace(/'/g, "''");
-  const script = `Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* | Where-Object { $_.DisplayName -like '*${safeName}*' } | Select-Object -ExpandProperty DisplayName`;
-  return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], (error, stdout) => {
-      if (error) {
-        log.warn('Environment check failed', error);
-        resolve(false);
-        return;
-      }
-      resolve(Boolean(stdout.trim()));
-    });
-  });
-}
-
 function isAllowedDownloadUrl(rawUrl) {
   try {
     const url = new URL(rawUrl);
@@ -1026,14 +653,6 @@ function reportInstallStatus(status, message) {
     return;
   }
   pendingStatusReports.push(payload);
-}
-
-async function checkEnvironmentDetailed(softwareName) {
-  const installed = await checkEnvironment(softwareName);
-  return {
-    softwareName,
-    installed,
-  };
 }
 
 async function sendEnvironmentReport(softwareName) {
@@ -1251,6 +870,9 @@ async function fetchCurrentPlaylist() {
   });
   const response = await axios.get(`http://${serverInfo.serverIp}:${serverInfo.httpPort}/api/client/playlist?machineId=${encodeURIComponent(machineId)}`, {
     timeout: 10000,
+    headers: {
+      'x-client-fingerprint': createFingerprint(),
+    },
   });
   await applyPlaylist(response.data);
 }
@@ -1303,28 +925,33 @@ async function probeServerHello(candidate, timeoutMs = NETWORK_PROBE_TIMEOUT_MS)
   }
 }
 
-async function testConfiguredServerConnection(endpoint = resolveConfiguredServerEndpoint()) {
-  if (!endpoint) {
+async function testConfiguredServerConnection(endpointOrList = resolveConfiguredServerEndpoints()) {
+  const candidates = Array.isArray(endpointOrList)
+    ? endpointOrList
+    : (endpointOrList ? [endpointOrList] : []);
+  if (!candidates.length) {
     return { ok: false, error: 'No server address configured' };
   }
-  const result = await probeServerHello(endpoint, Math.max(NETWORK_PROBE_TIMEOUT_MS, 3000));
-  if (!result) {
-    sendStatus({ connectionProbe: lastConnectionProbe, discovery: 'server-test-failed' });
-    return { ok: false, probe: lastConnectionProbe };
+  for (const endpoint of candidates) {
+    const result = await probeServerHello(endpoint, Math.max(NETWORK_PROBE_TIMEOUT_MS, 3000));
+    if (result) {
+      lastConnectionProbe = {
+        ok: true,
+        source: result.source,
+        target: result.displayAddress,
+        latencyMs: result.latencyMs,
+        approved: result.approved,
+        pairingCode: result.pairingCode || null,
+        serverIp: result.serverIp,
+        reportedServerIp: result.reportedServerIp,
+        checkedAt: new Date().toISOString(),
+      };
+      sendStatus({ connectionProbe: lastConnectionProbe, discovery: 'server-test-ok' });
+      return { ok: true, probe: lastConnectionProbe, server: result };
+    }
   }
-  lastConnectionProbe = {
-    ok: true,
-    source: result.source,
-    target: result.displayAddress,
-    latencyMs: result.latencyMs,
-    approved: result.approved,
-    pairingCode: result.pairingCode || null,
-    serverIp: result.serverIp,
-    reportedServerIp: result.reportedServerIp,
-    checkedAt: new Date().toISOString(),
-  };
-  sendStatus({ connectionProbe: lastConnectionProbe, discovery: 'server-test-ok' });
-  return { ok: true, probe: lastConnectionProbe, server: result };
+  sendStatus({ connectionProbe: lastConnectionProbe, discovery: 'server-test-failed' });
+  return { ok: false, probe: lastConnectionProbe };
 }
 
 function stopDiscoverySocket() {
@@ -1357,7 +984,8 @@ function scheduleManualServerRetry(reason = 'configured-server-retry', delayMs =
 }
 
 async function applyManualServerConnection(forceReconnect = false, reason = 'configured-server') {
-  const endpoint = resolveConfiguredServerEndpoint();
+  const endpoints = resolveConfiguredServerEndpoints();
+  const endpoint = endpoints[0] || null;
   if (!endpoint) {
     return false;
   }
@@ -1373,7 +1001,7 @@ async function applyManualServerConnection(forceReconnect = false, reason = 'con
   clearTimeout(reconnectTimer);
   sendStatus({ discovery: 'testing-configured-server', ws: forceReconnect ? 'reconnecting' : undefined });
 
-  const probe = await testConfiguredServerConnection(endpoint);
+  const probe = await testConfiguredServerConnection(endpoints);
   if (!probe.ok || !probe.server) {
     logClientEvent('configured_server_probe_failed', {
       category: 'discovery',
@@ -1419,34 +1047,27 @@ async function scanLocalNetworkForServer() {
     return;
   }
 
-  const localIp = resolvePreferredLocalIp();
-  if (!localIp) {
+  const scanSubnets = systemMonitorMod.getLanScanPrefixes(() => os.networkInterfaces());
+  if (!scanSubnets.length) {
     log.warn('Skipped local network probing because no local IPv4 address is available');
     return;
   }
 
-  const octets = localIp.split('.');
-  if (octets.length !== 4) {
-    log.warn('Skipped local network probing because local IPv4 address is invalid', { localIp });
-    return;
-  }
-
   networkProbeInFlight = true;
-  const prefix = `${octets[0]}.${octets[1]}.${octets[2]}.`;
-  const selfHost = Number(octets[3]);
   const candidates = [];
-  for (let host = 1; host <= 254; host += 1) {
-    if (host === selfHost) {
-      continue;
+  for (const subnet of scanSubnets) {
+    for (let host = 1; host <= 254; host += 1) {
+      if (host === subnet.selfHost) {
+        continue;
+      }
+      candidates.push(`${subnet.prefix}${host}`);
     }
-    candidates.push(`${prefix}${host}`);
   }
 
   sendStatus({ discovery: 'probing-lan' });
   logClientEvent('network_probe_started', {
     category: 'discovery',
-    localIp,
-    prefix,
+    subnets: scanSubnets.map((s) => s.prefix),
     timeoutMs: NETWORK_PROBE_TIMEOUT_MS,
     concurrency: NETWORK_PROBE_CONCURRENCY,
     candidateCount: candidates.length,
@@ -1475,16 +1096,19 @@ async function scanLocalNetworkForServer() {
       sendStatus({ discovery: 'probe-miss' });
       logClientEvent('network_probe_miss', {
         category: 'discovery',
-        prefix,
+        subnets: scanSubnets.map((s) => s.prefix),
         candidateCount: candidates.length,
+        nextRetryMs: networkProbeBackoffMs,
       }, 'warn');
+      scheduleNetworkProbeFallback(networkProbeBackoffMs);
+      networkProbeBackoffMs = Math.min(networkProbeBackoffMs * 2, 60000);
     }
   } finally {
     networkProbeInFlight = false;
   }
 }
 
-function scheduleNetworkProbeFallback() {
+function scheduleNetworkProbeFallback(delayMs = NETWORK_PROBE_DELAY_MS) {
   clearTimeout(networkProbeTimer);
   networkProbeTimer = setTimeout(() => {
     if (!serverInfo && !networkProbeInFlight && !isQuitting) {
@@ -1493,7 +1117,7 @@ function scheduleNetworkProbeFallback() {
         log.warn('Active HTTP probing failed', error);
       });
     }
-  }, NETWORK_PROBE_DELAY_MS);
+  }, delayMs);
 }
 
 function createDiscoverySocket() {
@@ -1505,17 +1129,29 @@ function createDiscoverySocket() {
   udpSocket.on('message', (msg, rinfo) => {
     try {
       const payload = JSON.parse(msg.toString());
-      if (payload.type !== 'SERVER_ACK') {
+      if (payload.type === 'SERVER_ACK') {
+        applyDiscoveredServer({
+          serverIp: payload.serverIp || rinfo.address,
+          wsPort: payload.wsPort || DEFAULT_WS_PORT,
+          httpPort: payload.httpPort || DEFAULT_HTTP_PORT,
+          approved: Boolean(payload.approved),
+          pairingCode: payload.pairingCode || null,
+        }, 'udp-ack');
         return;
       }
-
-      applyDiscoveredServer({
-        serverIp: payload.serverIp || rinfo.address,
-        wsPort: payload.wsPort || DEFAULT_WS_PORT,
-        httpPort: payload.httpPort || DEFAULT_HTTP_PORT,
-        approved: Boolean(payload.approved),
-        pairingCode: payload.pairingCode || null,
-      }, 'udp-ack');
+      if (payload.type === 'SERVER_ANNOUNCE' && !serverInfo) {
+        const host = payload.serverIp || rinfo.address;
+        probeServerHello({
+          host,
+          httpPort: Number(payload.httpPort) || DEFAULT_HTTP_PORT,
+          wsPort: Number(payload.wsPort) || DEFAULT_WS_PORT,
+          source: 'udp-beacon',
+        }).then((result) => {
+          if (result && !serverInfo) {
+            applyDiscoveredServer(result, 'udp-beacon');
+          }
+        }).catch(() => {});
+      }
     } catch (error) {
       log.warn('Failed to parse UDP ack', error);
     }
@@ -1543,11 +1179,14 @@ function broadcastDiscovery() {
     })
   );
 
-  udpSocket.send(payload, UDP_PORT, '255.255.255.255', (error) => {
-    if (error) {
-      log.warn('UDP discovery send failed', error);
-    }
-  });
+  const targets = systemMonitorMod.getBroadcastTargets(() => os.networkInterfaces());
+  for (const target of targets) {
+    udpSocket.send(payload, UDP_PORT, target, (error) => {
+      if (error) {
+        log.warn('UDP discovery send failed', { target, message: error.message });
+      }
+    });
+  }
 }
 
 function startHeartbeat() {
@@ -1591,6 +1230,16 @@ function startWsWatchdog(targetWs) {
 function scheduleReconnect() {
   clearTimeout(reconnectTimer);
   reconnectAttempts += 1;
+  if (!resolveConfiguredServerEndpoint() && reconnectAttempts >= 3) {
+    logClientEvent('ws_reconnect_fallback_rediscovery', {
+      category: 'ws',
+      reconnectAttempts,
+      previousServerIp: serverInfo?.serverIp || null,
+    }, 'warn');
+    reconnectAttempts = 0;
+    restartAutomaticDiscovery();
+    return;
+  }
   const delay = Math.min(1000 * (2 ** reconnectAttempts), MAX_BACKOFF_MS);
   reconnectTimer = setTimeout(() => {
     if (serverInfo && serverInfo.approved) {
@@ -1643,16 +1292,8 @@ function handleCommand(payload) {
   });
   switch (payload.command) {
     case 'CHECK_ENV':
-      checkEnvironment(payload.data.softwareName || 'VLC').then((installed) => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'ENV_STATUS',
-              softwareName: payload.data.softwareName,
-              installed,
-            })
-          );
-        }
+      sendEnvironmentReport(payload.data?.softwareName || 'VLC').catch((error) => {
+        log.warn('Failed to send requested environment report', error);
       });
       break;
     case 'RELOAD_PLAYER':
@@ -1945,7 +1586,7 @@ app.whenReady().then(async () => {
   fs.mkdirSync(releaseArchiveRoot, { recursive: true });
   refreshDiskSnapshot(true).catch((error) => log.warn('Failed to initialize disk snapshot', error));
   gpuStatus = app.getGPUFeatureStatus();
-  previousCpuSnapshot = takeCpuSnapshot();
+  systemMonitor.resetCpuSnapshot();
   if (!loadInstalledReleaseManifest()) {
     saveInstalledReleaseManifest({
       version: app.getVersion(),
@@ -1964,6 +1605,16 @@ app.whenReady().then(async () => {
   if (resolveConfiguredServerEndpoint()) {
     applyManualServerConnection(false, 'startup').catch((error) => log.warn('Configured server startup connection failed', error));
   } else {
+    const lastKnown = configStore.loadLastKnownServer();
+    if (lastKnown) {
+      probeServerHello(lastKnown, 2500)
+        .then((result) => {
+          if (result && !serverInfo) {
+            applyDiscoveredServer(result, 'last-known-server');
+          }
+        })
+        .catch(() => {});
+    }
     createDiscoverySocket();
   }
   scheduleNightlyRefresh();
@@ -2177,18 +1828,20 @@ ipcMain.handle('player:list-media-folder', async (_event, relativePath) => {
 
 ipcMain.handle('player:export-diagnostics', async () => {
   writeClientDiagnosticsSnapshot('export-requested', true);
-  latestDiagnosticsExportPath = diagnosticsSnapshotPath || clientLogDir;
+  const snapshotPath = diagnostics.getDiagnosticsSnapshotPath();
+  const logDir = diagnostics.getClientLogDir();
+  latestDiagnosticsExportPath = snapshotPath || logDir;
   return {
     success: true,
-    logDir: clientLogDir,
-    diagnosticsSnapshotPath,
+    logDir,
+    diagnosticsSnapshotPath: snapshotPath,
     logFilePath: log.transports.file.getFile().path,
     latestDiagnosticsExportPath,
   };
 });
 
 ipcMain.handle('player:open-diagnostics-folder', async () => {
-  const targetPath = latestDiagnosticsExportPath || diagnosticsSnapshotPath || clientLogDir;
+  const targetPath = latestDiagnosticsExportPath || diagnostics.getDiagnosticsSnapshotPath() || diagnostics.getClientLogDir();
   if (!targetPath) {
     throw new Error('No diagnostics export available');
   }

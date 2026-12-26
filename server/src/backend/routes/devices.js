@@ -64,11 +64,22 @@ function registerDeviceRoutes(server, options) {
     server.approvedDevices.add(machineId);
     server.saveApprovedDevices();
     server.discoveredDevices.set(machineId, { ...device, approved: true, pairingCode: null });
+    server.deviceRegistry.saveDevices(server.discoveredDevices);
     server.logEvent('device_pair_approved', {
       category: 'pairing',
       machineId,
     });
     res.json({ success: true });
+  });
+
+  app.post('/api/devices/groups', (req, res) => {
+    const { machineId, groups = [] } = req.body || {};
+    if (!machineId || !server.discoveredDevices.has(machineId)) {
+      res.status(404).json({ success: false, error: 'Unknown device' });
+      return;
+    }
+    const updated = server.setDeviceGroups(machineId, groups);
+    res.json({ success: true, machineId, groups: updated?.groups || [] });
   });
 
   app.post('/api/pair/unbind', (req, res) => {

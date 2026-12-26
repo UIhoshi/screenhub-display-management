@@ -21,32 +21,34 @@
 
 ## 3. 当前项目逻辑入口
 
-- 当前项目是否已有独立副本逻辑目录：否（已清理旧版 `V6` 副本，统一使用全局 `AgentLogic` 主逻辑）
+- 当前项目是否已有独立副本逻辑目录：否（已移除历史遗留的 `PROJECT_GUIDE_AND_README/history/AgentLogic_V5.md` 副本，统一接入全局 **AgentLogic V7.1.6** 主逻辑线）
 - 仓库入口说明：[../AGENTS.md](../AGENTS.md)
-- 当前逻辑归属：全局 `AgentLogic` 主逻辑线
+- 机器原生索引与因果台账：`.cmap/`（代码索引）与 `.cmap/causal.jsonl`（因果台账）
+- 当前逻辑归属：全局 `AgentLogic V7.1.6` 主逻辑线
 
 ## 4. 当前任务目标
 
-- 当前任务描述：补齐固定服务器地址 / 固定 IP 直连链路，并在客户端状态浮层提供临时连接状态页。
-- 当前任务类型：重构 / 维护
+- 当前任务描述：完成 AgentLogic V7.1.6 治理接入（含 `.cmap/` 索引与 `.cmap/causal.jsonl` 因果台账），并审查 UI、代码与架构可优化项。
+- 当前任务类型：治理接入 / 架构审计
 - 当前任务完成标准：
-  - [x] 清理旧 `AgentLogic/` 目录并替换为当前主逻辑包
-  - [x] 统一项目文档和入口文件中的逻辑入口路径
-  - [x] 补齐固定服务器地址 / 固定 IP 直连代码与文档之间的差异
-  - [ ] 完成固定 IP 场景实机回归
+  - [x] 清理历史 `PROJECT_GUIDE_AND_README/history/AgentLogic_V5.md` 并更新入口说明
+  - [x] 升级 `AGENTS.md` 至 AgentLogic V7.1.6 并初始化 `.cmap/` 与 `.cmap/causal.jsonl`
+  - [x] 完成 `client/` 与 `server/` 的 UI、代码、架构与安全问题诊断
+  - [x] 依用户确认分阶段推进 P0 修复、模块化重构与 Gate 2 UI 重塑
 
 ## 5. 当前任务所属模块 / 子系统
 
-- 所属模块：Documentation / Client Network Entry
-- 所属子系统：Project Management / Client Discovery
-- 与该任务直接相关的目录：`PROJECT_GUIDE_AND_README/`, `AgentLogic/`, `client/src/`, `server/src/backend/routes/`
+- 所属模块：Governance / Client & Server Architecture / Admin UI
+- 所属子系统：AgentLogic V7.1.6 Onboarding & Codebase Audit
+- 与该任务直接相关的目录：`PROJECT_GUIDE_AND_README/`, `.cmap/`, `client/src/`, `server/src/`
 - 与该任务直接相关的文档：`README.md`, `AGENTS.md`, `README_MASTER_CENTER.md`, `status/L2_CLIENT_ARCH.md`, `status/L3_FUNCTION_REGISTRY.md`
 
 ## 6. 关键入口文件
 
-- 主入口文件：`README.md`
-- 当前任务入口文件：`AgentLogic/00_START_HERE.md`
-- 关键链路涉及文件：`client/src/main.js`, `client/src/preload.js`, `client/src/renderer/index.html`, `server/src/backend/routes/system.js`, `scripts/check-logic-entry.js`
+- 主入口文件：`README.md`、`AGENTS.md`
+- 文档中心入口：`PROJECT_GUIDE_AND_README/README_MASTER_CENTER.md`
+- 机器原生因果台账：`.cmap/causal.jsonl`
+- 关键链路涉及文件：`client/src/main.js`, `client/src/preload.js`, `client/src/renderer/index.html`, `server/src/backend/server.js`, `server/src/backend/routes/system.js`, `server/src/admin-ui/index.html`
 
 ## 7. 关键函数 / 类
 

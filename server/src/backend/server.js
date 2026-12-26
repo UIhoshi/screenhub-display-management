@@ -13,6 +13,17 @@ const multer = require('multer');
 const WebSocket = require('ws');
 const log = require('electron-log');
 const networkUtils = require('./utils/network');
+const {
+  SESSION_COOKIE_NAME,
+  createSessionToken,
+  isAllowedCorsOrigin,
+  isLoopbackRequest,
+} = require('./utils/auth');
+const createAssetCatalog = require('./services/asset-catalog');
+const createDiagnosticsService = require('./services/diagnostics');
+const createSmbPusher = require('./services/smb-pusher');
+const { createDeviceRegistry } = require('./services/device-registry');
+const { createSchedulerService } = require('./services/scheduler');
 const registerSystemRoutes = require('./routes/system');
 const registerAssetRoutes = require('./routes/assets');
 const registerPlaylistRoutes = require('./routes/playlist');
@@ -36,6 +47,8 @@ const PLAYLIST_PATH = path.join(STORAGE_ROOT, 'playlist.json');
 const DEVICE_PLAYLISTS_PATH = path.join(STORAGE_ROOT, 'device-playlists.json');
 const APPROVED_DEVICES_PATH = path.join(STORAGE_ROOT, 'approved-devices.json');
 const DEVICE_SETTINGS_PATH = path.join(STORAGE_ROOT, 'device-settings.json');
+const DEVICE_REGISTRY_PATH = path.join(STORAGE_ROOT, 'devices-registry.json');
+const SCHEDULES_PATH = path.join(STORAGE_ROOT, 'schedules.json');
 const ADMIN_UI_INDEX_PATH = path.join(__dirname, '../admin-ui/index.html');
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.m4v']);
@@ -77,10 +90,41 @@ class AdServer {
     this.assetUpload = multer({ dest: path.join(STORAGE_ROOT, '_uploads_assets') });
     this.installerUpload = multer({ dest: path.join(STORAGE_ROOT, '_uploads_installers') });
     this.stopWebSocketGateway = null;
+    this.stopUdpDiscovery = null;
+    this.scheduleTimer = null;
+    this.deviceScheduleStates = new Map();
     this.logDir = options.logDir || process.env.AD_ACTIVE_SERVER_LOG_DIR || null;
     this.lastDiagnosticsWriteAt = 0;
     this.latestDiagnosticsExport = null;
     this.assetHashCache = new Map();
+    this.deviceRegistry = createDeviceRegistry({ registryPath: DEVICE_REGISTRY_PATH });
+    this.schedulerService = createSchedulerService({ schedulesPath: SCHEDULES_PATH });
+    this.assetCatalog = createAssetCatalog({
+      mediaRoot: MEDIA_ROOT,
+      imageExtensions: IMAGE_EXTENSIONS,
+      videoExtensions: VIDEO_EXTENSIONS,
+      textExtensions: TEXT_EXTENSIONS,
+      assetHashCache: this.assetHashCache,
+      createAbsoluteUrl: (machineId, basePath, fileName) => this.createAbsoluteUrl(machineId, basePath, fileName),
+    });
+    this.diagnosticsService = createDiagnosticsService(this, {
+      diagnosticsRoot: DIAGNOSTICS_ROOT,
+      storageRoot: STORAGE_ROOT,
+      retentionCount: DIAGNOSTIC_EXPORT_RETENTION_COUNT,
+      ports: { http: HTTP_PORT, ws: WS_PORT, udp: UDP_PORT },
+      paths: {
+        playlistPath: PLAYLIST_PATH,
+        approvedDevicesPath: APPROVED_DEVICES_PATH,
+        deviceSettingsPath: DEVICE_SETTINGS_PATH,
+        devicePlaylistsPath: DEVICE_PLAYLISTS_PATH,
+      },
+    });
+    this.smbPusher = createSmbPusher(this, {
+      mediaRoot: MEDIA_ROOT,
+      clientPushShareName: CLIENT_PUSH_SHARE_NAME,
+      clientPushSubdir: CLIENT_PUSH_SUBDIR,
+      remoteStartTaskName: REMOTE_START_TASK_NAME,
+    });
 
     this.ensureStorage();
     this.initExpress();
@@ -119,180 +163,23 @@ class AdServer {
   }
 
   buildDiagnosticsSnapshot(machineId = null) {
-    const targetMachineId = machineId ? String(machineId).trim() : null;
-    const discoveredDevices = Array.from(this.discoveredDevices.values());
-    const filteredDevices = targetMachineId
-      ? discoveredDevices.filter((device) => device.machineId === targetMachineId)
-      : discoveredDevices;
-    const connectedClients = targetMachineId
-      ? Array.from(this.clients.keys()).filter((id) => id === targetMachineId)
-      : Array.from(this.clients.keys());
-    const approvedDevices = targetMachineId
-      ? Array.from(this.approvedDevices).filter((id) => id === targetMachineId)
-      : Array.from(this.approvedDevices).sort();
-    const devicePlaylists = this.loadDevicePlaylists();
-    const deviceSettings = this.loadDeviceSettings();
-    return {
-      generatedAt: new Date().toISOString(),
-      machineId: targetMachineId,
-      logDir: this.logDir,
-      storageRoot: STORAGE_ROOT,
-      ports: {
-        http: HTTP_PORT,
-        ws: WS_PORT,
-        udp: UDP_PORT,
-      },
-      approvedDevices,
-      connectedClients,
-      discoveredDevices: filteredDevices,
-      activePlaylist: this.getResolvedPlaylist(targetMachineId),
-      devicePlaylists: targetMachineId
-        ? { [targetMachineId]: devicePlaylists[targetMachineId] || null }
-        : devicePlaylists,
-      deviceSettings: targetMachineId
-        ? { [targetMachineId]: deviceSettings[targetMachineId] || null }
-        : deviceSettings,
-      latestClientRelease: this.getLatestClientRelease(),
-      installerCatalog: this.getInstallerCatalog(),
-      latestDiagnosticsExport: this.latestDiagnosticsExport,
-    };
+    return this.diagnosticsService.buildDiagnosticsSnapshot(machineId);
   }
 
   writeDiagnosticsSnapshot(reason = 'manual', force = false, machineId = null) {
-    const now = Date.now();
-    const snapshotFileName = machineId ? `server-diagnostics-${machineId}.json` : 'server-diagnostics.json';
-    if (!force && !machineId && now - this.lastDiagnosticsWriteAt < 1000) {
-      return path.join(DIAGNOSTICS_ROOT, snapshotFileName);
-    }
-    const snapshotPath = path.join(DIAGNOSTICS_ROOT, snapshotFileName);
-    const payload = {
-      reason,
-      ...this.buildDiagnosticsSnapshot(machineId),
-    };
-    fs.writeFileSync(snapshotPath, JSON.stringify(payload, null, 2));
-    if (!machineId) {
-      this.lastDiagnosticsWriteAt = now;
-    }
-    return snapshotPath;
+    return this.diagnosticsService.writeDiagnosticsSnapshot(reason, force, machineId);
   }
 
   pruneDiagnosticExports() {
-    try {
-      const entries = fs.readdirSync(DIAGNOSTICS_ROOT, { withFileTypes: true })
-        .filter((entry) => entry.isFile() && entry.name.startsWith('support-package-') && entry.name.endsWith('.zip'))
-        .map((entry) => {
-          const fullPath = path.join(DIAGNOSTICS_ROOT, entry.name);
-          const stats = fs.statSync(fullPath);
-          return { fullPath, mtimeMs: stats.mtimeMs };
-        })
-        .sort((left, right) => right.mtimeMs - left.mtimeMs);
-      for (const stale of entries.slice(Math.max(DIAGNOSTIC_EXPORT_RETENTION_COUNT, 1))) {
-        fs.rmSync(stale.fullPath, { force: true });
-      }
-    } catch (_error) {
-      // Best-effort pruning.
-    }
+    return this.diagnosticsService.pruneDiagnosticExports();
   }
 
   async exportDiagnosticsPackage(machineId = null) {
-    const normalizedMachineId = machineId ? String(machineId).trim() : null;
-    if (normalizedMachineId && !this.discoveredDevices.has(normalizedMachineId)) {
-      throw new Error(`Unknown device: ${normalizedMachineId}`);
-    }
-    const exportId = this.createTraceId(normalizedMachineId ? `support_${normalizedMachineId}` : 'support');
-    const exportRoot = path.join(DIAGNOSTICS_ROOT, exportId);
-    const logsTargetDir = path.join(exportRoot, 'logs');
-    fs.mkdirSync(logsTargetDir, { recursive: true });
-
-    const snapshotPath = this.writeDiagnosticsSnapshot('export', true, normalizedMachineId);
-    fs.copyFileSync(snapshotPath, path.join(exportRoot, normalizedMachineId ? `device-diagnostics-${normalizedMachineId}.json` : 'server-diagnostics.json'));
-    if (fs.existsSync(PLAYLIST_PATH)) {
-      fs.copyFileSync(PLAYLIST_PATH, path.join(exportRoot, 'playlist.json'));
-    }
-    if (fs.existsSync(APPROVED_DEVICES_PATH)) {
-      fs.copyFileSync(APPROVED_DEVICES_PATH, path.join(exportRoot, 'approved-devices.json'));
-    }
-    if (fs.existsSync(DEVICE_SETTINGS_PATH)) {
-      fs.copyFileSync(DEVICE_SETTINGS_PATH, path.join(exportRoot, 'device-settings.json'));
-    }
-    if (fs.existsSync(DEVICE_PLAYLISTS_PATH)) {
-      fs.copyFileSync(DEVICE_PLAYLISTS_PATH, path.join(exportRoot, 'device-playlists.json'));
-    }
-
-    if (this.logDir && fs.existsSync(this.logDir)) {
-      for (const entry of fs.readdirSync(this.logDir, { withFileTypes: true })) {
-        if (!entry.isFile()) {
-          continue;
-        }
-        const sourcePath = path.join(this.logDir, entry.name);
-        if (!entry.name.endsWith('.log') && !entry.name.includes('.log.')) {
-          continue;
-        }
-        fs.copyFileSync(sourcePath, path.join(logsTargetDir, entry.name));
-      }
-    }
-
-    const zipPath = path.join(DIAGNOSTICS_ROOT, `support-package-${exportId}.zip`);
-    await new Promise((resolve, reject) => {
-      const script = [
-        `$src = '${exportRoot.replace(/'/g, "''")}'`,
-        `$dst = '${zipPath.replace(/'/g, "''")}'`,
-        "if (Test-Path $dst) { Remove-Item -LiteralPath $dst -Force }",
-        "Compress-Archive -LiteralPath (Join-Path $src '*') -DestinationPath $dst -Force",
-      ].join('; ');
-      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], (error) => {
-        if (error) {
-          reject(error);
-          return;
-        }
-        resolve();
-      });
-    });
-
-    fs.rmSync(exportRoot, { recursive: true, force: true });
-    this.pruneDiagnosticExports();
-    this.latestDiagnosticsExport = {
-      exportId,
-      zipPath,
-      snapshotPath,
-      machineId: normalizedMachineId,
-      exportedAt: new Date().toISOString(),
-    };
-    this.logEvent('diagnostics_package_exported', {
-      category: 'diagnostics',
-      exportId,
-      zipPath,
-      machineId: normalizedMachineId,
-    });
-    return {
-      exportId,
-      zipPath,
-      snapshotPath,
-      machineId: normalizedMachineId,
-    };
+    return this.diagnosticsService.exportDiagnosticsPackage(machineId);
   }
 
   async openLatestDiagnosticsExportFolder() {
-    const latestPath = this.latestDiagnosticsExport?.zipPath;
-    if (!latestPath || !fs.existsSync(latestPath)) {
-      throw new Error('No diagnostics export package available');
-    }
-    await new Promise((resolve, reject) => {
-      execFile('explorer.exe', ['/select,', latestPath], (error) => {
-        if (error) {
-          reject(error);
-          return;
-        }
-        resolve();
-      });
-    });
-    this.logEvent('diagnostics_export_folder_opened', {
-      category: 'diagnostics',
-      zipPath: latestPath,
-    });
-    return {
-      zipPath: latestPath,
-    };
+    return this.diagnosticsService.openLatestDiagnosticsExportFolder();
   }
 
   ensureStorage() {
@@ -331,6 +218,7 @@ class AdServer {
       fs.writeFileSync(DEVICE_SETTINGS_PATH, JSON.stringify({}, null, 2));
     }
     this.approvedDevices = new Set(this.loadApprovedDevices());
+    this.discoveredDevices = this.deviceRegistry.loadInitialDevices(this.approvedDevices);
   }
 
   loadApprovedDevices() {
@@ -383,7 +271,23 @@ class AdServer {
 
   initExpress() {
     this.app.set('etag', false);
-    this.app.use(cors());
+    this.app.use((req, res, next) => {
+      const origin = req.get('origin');
+      if (origin && !isAllowedCorsOrigin(origin, req.get('host'), HTTP_PORT)) {
+        res.status(403).json({ success: false, error: 'Origin not allowed' });
+        return;
+      }
+      cors({
+        origin: (reqOrigin, callback) => callback(null, isAllowedCorsOrigin(reqOrigin, req.get('host'), HTTP_PORT)),
+        credentials: true,
+      })(req, res, next);
+    });
+    this.app.use((_req, res, next) => {
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      next();
+    });
     this.app.use(express.json({ limit: '1mb' }));
     this.app.use('/api', (req, res, next) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -407,14 +311,23 @@ class AdServer {
       });
       next();
     });
-    this.app.get(['/', '/index.html'], (_req, res) => {
+    this.app.get(['/', '/index.html'], (req, res) => {
       try {
         const html = fs.readFileSync(ADMIN_UI_INDEX_PATH, 'utf8');
+        const loopback = isLoopbackRequest(req);
+        if (loopback) {
+          res.cookie(SESSION_COOKIE_NAME, createSessionToken(this.adminToken), {
+            httpOnly: true,
+            sameSite: 'strict',
+            path: '/',
+          });
+        }
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
         res.setHeader('Surrogate-Control', 'no-store');
-        res.type('html').send(html.replace(/__AD_ADMIN_TOKEN_JSON__/g, JSON.stringify(this.adminToken)));
+        const injectedToken = loopback ? JSON.stringify(this.adminToken) : 'null';
+        res.type('html').send(html.replace(/__AD_ADMIN_TOKEN_JSON__/g, injectedToken));
       } catch (error) {
         res.status(500).send(error.message);
       }
@@ -458,9 +371,10 @@ class AdServer {
   }
 
   initUDP() {
-    registerUdpDiscovery(this, {
+    this.stopUdpDiscovery = registerUdpDiscovery(this, {
       httpPort: HTTP_PORT,
       wsPort: WS_PORT,
+      udpPort: UDP_PORT,
     });
   }
 
@@ -473,109 +387,43 @@ class AdServer {
   }
 
   createFileHash(filePath) {
-    return this.createHashFromFile(filePath, 'sha256');
+    return this.assetCatalog.createFileHash(filePath);
   }
 
   createMd5Hash(filePath) {
-    return this.createHashFromFile(filePath, 'md5');
+    return this.assetCatalog.createMd5Hash(filePath);
   }
 
   createHashFromFile(filePath, algorithm) {
-    const hash = crypto.createHash(algorithm);
-    const fd = fs.openSync(filePath, 'r');
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
-
-    try {
-      while (true) {
-        const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
-        if (bytesRead === 0) {
-          break;
-        }
-        hash.update(buffer.subarray(0, bytesRead));
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
-
-    return hash.digest('hex');
+    return this.assetCatalog.createHashFromFile(filePath, algorithm);
   }
 
   getMediaType(fileName) {
-    const ext = path.extname(fileName).toLowerCase();
-    if (IMAGE_EXTENSIONS.has(ext)) {
-      return 'image';
-    }
-    if (VIDEO_EXTENSIONS.has(ext)) {
-      return 'video';
-    }
-    if (TEXT_EXTENSIONS.has(ext)) {
-      return 'text';
-    }
-    return 'file';
+    return this.assetCatalog.getMediaType(fileName);
   }
 
   sanitizeAssetSegment(segment, fallback = 'item') {
-    const safeSegment = String(segment || '')
-      .normalize('NFC')
-      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
-      .trim()
-      .replace(/[. ]+$/g, '');
-    return safeSegment || fallback;
+    return this.assetCatalog.sanitizeAssetSegment(segment, fallback);
   }
 
   normalizeAssetDirectory(relativePath) {
-    const parts = String(relativePath || '')
-      .split(/[\\/]+/)
-      .map((segment) => this.sanitizeAssetSegment(segment))
-      .filter(Boolean);
-    return parts.join('/');
+    return this.assetCatalog.normalizeAssetDirectory(relativePath);
   }
 
   normalizeAssetRelativePath(relativePath) {
-    const parts = String(relativePath || '')
-      .split(/[\\/]+/)
-      .map((segment, index, all) => this.sanitizeAssetSegment(segment, index === all.length - 1 ? 'asset' : 'folder'))
-      .filter(Boolean);
-    return parts.join('/');
+    return this.assetCatalog.normalizeAssetRelativePath(relativePath);
   }
 
   buildUniqueAssetPath(directorySegments, fileName) {
-    const safeFileName = this.sanitizeAssetSegment(fileName, 'asset');
-    const ext = path.extname(safeFileName);
-    const baseName = path.basename(safeFileName, ext) || 'asset';
-    let suffix = 0;
-
-    while (true) {
-      const candidateName = suffix === 0 ? safeFileName : `${baseName}-${suffix + 1}${ext}`;
-      const relativePath = [...directorySegments, candidateName].filter(Boolean).join('/');
-      if (!fs.existsSync(path.join(MEDIA_ROOT, relativePath))) {
-        return relativePath;
-      }
-      suffix += 1;
-    }
+    return this.assetCatalog.buildUniqueAssetPath(directorySegments, fileName);
   }
 
   buildAssetStoragePath(originalName, relativePath, baseDir = '') {
-    const normalizedBaseDir = this.normalizeAssetDirectory(baseDir);
-    const rawRelativePath = String(relativePath || originalName || 'asset');
-    const inputSegments = rawRelativePath.split(/[\\/]+/).filter(Boolean);
-    const fallbackFileName = path.basename(originalName || 'asset');
-    const rawFileName = inputSegments.pop() || fallbackFileName;
-    const directorySegments = inputSegments.map((segment) => this.sanitizeAssetSegment(segment, 'folder')).filter(Boolean);
-    const sanitizedFileName = this.sanitizeAssetSegment(rawFileName, fallbackFileName || 'asset');
-    return this.buildUniqueAssetPath([normalizedBaseDir, ...directorySegments].filter(Boolean), sanitizedFileName);
+    return this.assetCatalog.buildAssetStoragePath(originalName, relativePath, baseDir);
   }
 
   normalizeDurationMs(value, mediaType) {
-    if (mediaType === 'video') {
-      return undefined;
-    }
-
-    const numericValue = Number(value);
-    if (Number.isFinite(numericValue) && numericValue > 0) {
-      return Math.round(numericValue);
-    }
-    return 5000;
+    return this.assetCatalog.normalizeDurationMs(value, mediaType);
   }
 
   getServerIpForMachine(machineId) {
@@ -612,381 +460,47 @@ class AdServer {
   }
 
   remoteStartClient(machineId) {
-    const device = this.discoveredDevices.get(machineId);
-    if (!device?.ip) {
-      return Promise.reject(new Error(`Device IP is unavailable for ${machineId}`));
-    }
-    if (!this.remoteStartUser || !this.remoteStartPassword) {
-      return Promise.reject(new Error('Remote start credentials are not configured on the server'));
-    }
-
-    const fallbackToShareTrigger = (reasonMessage) => {
-      const triggerPath = this.getClientRemoteStartTriggerPath(machineId);
-      if (!triggerPath) {
-        throw new Error(reasonMessage || `Client control path is unavailable for ${machineId}`);
-      }
-      fs.mkdirSync(path.dirname(triggerPath), { recursive: true });
-      fs.writeFileSync(triggerPath, JSON.stringify({
-        machineId,
-        requestedAt: new Date().toISOString(),
-        requestedBy: 'server',
-        reason: reasonMessage || 'scheduled-task-access-denied',
-      }, null, 2));
-      log.info('Remote start trigger file written', {
-        machineId,
-        ip: device.ip,
-        triggerPath,
-      });
-      return {
-        machineId,
-        ip: device.ip,
-        triggerPath,
-        mode: 'share-trigger',
-      };
-    };
-
-    return new Promise((resolve, reject) => {
-      const args = [
-        '/Run',
-        '/S', device.ip,
-        '/U', this.remoteStartUser,
-        '/P', this.remoteStartPassword,
-        '/TN', REMOTE_START_TASK_NAME,
-      ];
-
-      execFile('schtasks.exe', args, (error, stdout, stderr) => {
-        if (error) {
-          const reason = stderr?.trim() || stdout?.trim() || error.message;
-          try {
-            resolve(fallbackToShareTrigger(reason));
-          } catch (fallbackError) {
-            log.warn('Remote start fallback failed', {
-              machineId,
-              ip: device.ip,
-              message: fallbackError.message,
-            });
-            reject(fallbackError);
-          }
-          return;
-        }
-
-        log.info('Remote start client triggered', {
-          machineId,
-          ip: device.ip,
-          taskName: REMOTE_START_TASK_NAME,
-        });
-        resolve({
-          machineId,
-          ip: device.ip,
-          taskName: REMOTE_START_TASK_NAME,
-          output: stdout.trim(),
-        });
-      });
-    });
+    return this.smbPusher.remoteStartClient(machineId);
   }
 
   getClientPushRoot(machineId) {
-    const device = machineId ? this.discoveredDevices.get(machineId) : null;
-    if (!device?.ip) {
-      return null;
-    }
-    return `\\\\${device.ip}\\${CLIENT_PUSH_SHARE_NAME}\\${CLIENT_PUSH_SUBDIR.replace(/[\\/]+/g, '\\')}`;
+    return this.smbPusher.getClientPushRoot(machineId);
   }
 
   getClientPushTargetPath(machineId, fileName) {
-    const pushRoot = this.getClientPushRoot(machineId);
-    if (!pushRoot) {
-      return null;
-    }
-    return path.join(pushRoot, ...this.normalizeAssetRelativePath(fileName || '').split('/'));
+    return this.smbPusher.getClientPushTargetPath(machineId, fileName);
   }
 
   getClientControlRoot(machineId) {
-    const device = machineId ? this.discoveredDevices.get(machineId) : null;
-    if (!device?.ip) {
-      return null;
-    }
-    return `\\\\${device.ip}\\${CLIENT_PUSH_SHARE_NAME}\\client\\control`;
+    return this.smbPusher.getClientControlRoot(machineId);
   }
 
   getClientRemoteStartTriggerPath(machineId) {
-    const controlRoot = this.getClientControlRoot(machineId);
-    return controlRoot ? path.join(controlRoot, 'start-request.json') : null;
+    return this.smbPusher.getClientRemoteStartTriggerPath(machineId);
   }
 
   getClientPushMetaPath(machineId, fileName) {
-    const targetPath = this.getClientPushTargetPath(machineId, fileName);
-    return targetPath ? `${targetPath}.meta.json` : null;
+    return this.smbPusher.getClientPushMetaPath(machineId, fileName);
   }
 
   readClientPushMeta(machineId, fileName) {
-    const metaPath = this.getClientPushMetaPath(machineId, fileName);
-    if (!metaPath || !fs.existsSync(metaPath)) {
-      return null;
-    }
-    try {
-      return JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-    } catch (_error) {
-      return null;
-    }
+    return this.smbPusher.readClientPushMeta(machineId, fileName);
   }
 
   writeClientPushMeta(machineId, fileName, payload) {
-    const metaPath = this.getClientPushMetaPath(machineId, fileName);
-    if (!metaPath) {
-      return;
-    }
-    fs.mkdirSync(path.dirname(metaPath), { recursive: true });
-    fs.writeFileSync(metaPath, JSON.stringify(payload, null, 2));
+    return this.smbPusher.writeClientPushMeta(machineId, fileName, payload);
   }
 
   async copyAssetToClient(machineId, fileName, expectedSha256 = null) {
-    const normalizedFileName = this.normalizeAssetRelativePath(fileName || '');
-    const sourcePath = path.join(MEDIA_ROOT, normalizedFileName);
-    const targetPath = this.getClientPushTargetPath(machineId, normalizedFileName);
-
-    if (!targetPath) {
-      throw new Error(`Client push path is unavailable for ${machineId}`);
-    }
-    if (!fs.existsSync(sourcePath)) {
-      throw new Error(`Asset not found for push: ${normalizedFileName}`);
-    }
-
-    const sourceStats = await fs.promises.stat(sourcePath);
-    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-    try {
-      const targetStats = await fs.promises.stat(targetPath);
-      if (targetStats.size === sourceStats.size) {
-        const existingMeta = this.readClientPushMeta(machineId, normalizedFileName);
-        if (
-          existingMeta
-          && Number(existingMeta.size || 0) === sourceStats.size
-          && (!expectedSha256 || existingMeta.sha256 === expectedSha256)
-        ) {
-          return { skipped: true, size: sourceStats.size, targetPath };
-        }
-        if (!expectedSha256 && !existingMeta) {
-          return { skipped: true, size: sourceStats.size, targetPath };
-        }
-        if (expectedSha256 && this.createFileHash(targetPath) === expectedSha256) {
-          this.writeClientPushMeta(machineId, normalizedFileName, {
-            fileName: normalizedFileName,
-            size: sourceStats.size,
-            sha256: expectedSha256,
-            updatedAt: new Date().toISOString(),
-          });
-          return { skipped: true, size: sourceStats.size, targetPath };
-        }
-      }
-    } catch (_error) {
-      // target missing, continue with copy
-    }
-
-    await pipeline(
-      fs.createReadStream(sourcePath, { highWaterMark: 4 * 1024 * 1024 }),
-      fs.createWriteStream(targetPath, { highWaterMark: 4 * 1024 * 1024 })
-    );
-    this.writeClientPushMeta(machineId, normalizedFileName, {
-      fileName: normalizedFileName,
-      size: sourceStats.size,
-      sha256: expectedSha256 || this.createFileHash(sourcePath),
-      updatedAt: new Date().toISOString(),
-    });
-    return { skipped: false, size: sourceStats.size, targetPath };
+    return this.smbPusher.copyAssetToClient(machineId, fileName, expectedSha256);
   }
 
   async pushPlaylistAssetsToDevice(machineId, playlist) {
-    const syncId = playlist?.syncId || this.createTraceId('playlist');
-    const folderExpansions = new Map();
-    const mediaItems = Array.isArray(playlist?.items)
-      ? playlist.items.flatMap((item) => {
-        if (!item) {
-          return [];
-        }
-        if (item.type === 'folder' && item.path) {
-          const expandedItems = this.getAssetCatalog(item.path)
-            .filter((asset) => ['image', 'video', 'text'].includes(asset.type))
-            .map((asset) => ({
-              ...asset,
-              ...(asset.type === 'image' && typeof item.durationMs === 'number'
-                ? { durationMs: item.durationMs }
-                : {}),
-            }));
-          folderExpansions.set(item.path, expandedItems);
-          return expandedItems;
-        }
-        if (item.fileName && ['image', 'video', 'text'].includes(item.type)) {
-          return [item];
-        }
-        return [];
-      })
-      : [];
-
-    if (!mediaItems.length) {
-      return playlist;
-    }
-
-    const startedAt = new Date().toISOString();
-    const totalBytes = mediaItems.reduce((sum, item) => sum + Number(item.size || 0), 0);
-    let transferredBytes = 0;
-    const startedMs = Date.now();
-
-    try {
-      for (const item of mediaItems) {
-        const itemStartedMs = Date.now();
-        this.logEvent('playlist_asset_push_started', {
-          category: 'playlist',
-          syncId,
-          machineId,
-          fileName: item.fileName,
-          size: item.size || null,
-          targetPath: this.getClientPushTargetPath(machineId, item.fileName),
-        });
-        this.updateDevice(machineId, {
-          downloadStatus: {
-            ...((this.discoveredDevices.get(machineId) || {}).downloadStatus || {}),
-            push: {
-              scope: 'push',
-              state: 'downloading',
-              fileName: item.fileName,
-              percent: totalBytes > 0 ? Number(((transferredBytes / totalBytes) * 100).toFixed(1)) : null,
-              downloadedBytes: transferredBytes,
-              totalBytes,
-              bytesPerSecond: transferredBytes > 0 ? Number((transferredBytes / Math.max((Date.now() - startedMs) / 1000, 0.1)).toFixed(0)) : null,
-              startedAt,
-              updatedAt: new Date().toISOString(),
-              targetPath: this.getClientPushTargetPath(machineId, item.fileName),
-              error: null,
-            },
-          },
-        });
-
-        const result = await this.copyAssetToClient(machineId, item.fileName, item.sha256 || null);
-        transferredBytes += Number(item.size || result.size || 0);
-        this.logEvent('playlist_asset_push_completed', {
-          category: 'playlist',
-          syncId,
-          machineId,
-          fileName: item.fileName,
-          skipped: result.skipped,
-          size: result.size,
-          durationMs: Date.now() - itemStartedMs,
-          targetPath: result.targetPath,
-        });
-      }
-    } catch (error) {
-      this.logEvent('playlist_asset_push_failed', {
-        category: 'playlist',
-        syncId,
-        machineId,
-        transferredBytes,
-        totalBytes,
-        error: error.message,
-      }, 'warn');
-      this.updateDevice(machineId, {
-        downloadStatus: {
-          ...((this.discoveredDevices.get(machineId) || {}).downloadStatus || {}),
-          push: {
-            scope: 'push',
-            state: 'failed',
-            fileName: mediaItems.find(Boolean)?.fileName || null,
-            percent: totalBytes > 0 ? Number(((transferredBytes / totalBytes) * 100).toFixed(1)) : null,
-            downloadedBytes: transferredBytes,
-            totalBytes,
-            bytesPerSecond: null,
-            startedAt,
-            updatedAt: new Date().toISOString(),
-            targetPath: this.getClientPushTargetPath(machineId, mediaItems.find(Boolean)?.fileName || ''),
-            error: error.message,
-          },
-        },
-      });
-      throw error;
-    }
-
-    const copiedItems = new Map(mediaItems.map((item) => [
-      item.fileName,
-      {
-        ...item,
-        pushedRelativePath: item.fileName,
-        pushMode: 'server-copy',
-      },
-    ]));
-
-    this.updateDevice(machineId, {
-      downloadStatus: {
-        ...((this.discoveredDevices.get(machineId) || {}).downloadStatus || {}),
-        push: {
-          scope: 'push',
-          state: 'completed',
-          fileName: mediaItems[mediaItems.length - 1].fileName,
-          percent: 100,
-          downloadedBytes: transferredBytes,
-          totalBytes,
-          bytesPerSecond: null,
-          startedAt,
-          updatedAt: new Date().toISOString(),
-          targetPath: this.getClientPushTargetPath(machineId, mediaItems[mediaItems.length - 1].fileName),
-          skipped: transferredBytes === 0,
-          error: null,
-        },
-      },
-    });
-
-    this.logEvent('playlist_asset_push_batch_completed', {
-      category: 'playlist',
-      syncId,
-      machineId,
-      assetCount: mediaItems.length,
-      transferredBytes,
-      totalBytes,
-      durationMs: Date.now() - startedMs,
-    });
-
-    return {
-      ...playlist,
-      syncId,
-      items: (playlist.items || []).map((item) => {
-        if (item?.type === 'folder' && item.path) {
-          const expandedItems = folderExpansions.get(item.path) || [];
-          return {
-            ...item,
-            entries: expandedItems.map((asset) => copiedItems.get(asset.fileName) || asset),
-          };
-        }
-        return copiedItems.get(item?.fileName) || item;
-      }),
-    };
+    return this.smbPusher.pushPlaylistAssetsToDevice(machineId, playlist);
   }
 
   describeAssetFile(fileName, machineId = null) {
-    const filePath = path.join(MEDIA_ROOT, fileName);
-    const stats = fs.statSync(filePath);
-    const cached = this.assetHashCache.get(filePath);
-    let md5;
-    let sha256;
-    if (cached && cached.size === stats.size && cached.mtimeMs === stats.mtimeMs) {
-      ({ md5, sha256 } = cached);
-    } else {
-      md5 = this.createMd5Hash(filePath);
-      sha256 = this.createFileHash(filePath);
-      this.assetHashCache.set(filePath, {
-        size: stats.size,
-        mtimeMs: stats.mtimeMs,
-        md5,
-        sha256,
-      });
-    }
-    return {
-      fileName,
-      name: path.basename(fileName),
-      directory: path.posix.dirname(fileName) === '.' ? '' : path.posix.dirname(fileName),
-      type: this.getMediaType(fileName),
-      size: stats.size,
-      src: this.createAbsoluteUrl(machineId, '/media', fileName),
-      md5,
-      sha256,
-    };
+    return this.assetCatalog.describeAssetFile(fileName, machineId);
   }
 
   persistScreenshot(machineId, dataUrl) {
@@ -1046,54 +560,11 @@ class AdServer {
   }
 
   getAssetCatalog(relativeDir = '') {
-    const normalizedDir = this.normalizeAssetDirectory(relativeDir);
-    const sourceDir = path.join(MEDIA_ROOT, normalizedDir);
-    if (!fs.existsSync(sourceDir)) {
-      return [];
-    }
-
-    const walk = (directory, nestedRelativeDir = '') => fs
-      .readdirSync(directory, { withFileTypes: true })
-      .sort((left, right) => left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: 'base' }))
-      .flatMap((entry) => {
-        const nextRelativePath = nestedRelativeDir ? `${nestedRelativeDir}/${entry.name}` : entry.name;
-        const fullPath = path.join(directory, entry.name);
-        if (entry.isDirectory()) {
-          return walk(fullPath, nextRelativePath);
-        }
-        return this.describeAssetFile(nextRelativePath);
-      });
-
-    return walk(sourceDir, normalizedDir);
+    return this.assetCatalog.getAssetCatalog(relativeDir);
   }
 
   getAssetDirectory(relativeDir = '') {
-    const normalizedDir = this.normalizeAssetDirectory(relativeDir);
-    const targetDir = path.join(MEDIA_ROOT, normalizedDir);
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
-
-    const entries = fs.readdirSync(targetDir, { withFileTypes: true });
-    const directories = entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => ({
-        name: entry.name,
-        path: [normalizedDir, entry.name].filter(Boolean).join('/'),
-      }))
-      .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }));
-    const files = entries
-      .filter((entry) => entry.isFile())
-      .map((entry) => this.describeAssetFile([normalizedDir, entry.name].filter(Boolean).join('/')))
-      .sort((left, right) => left.fileName.localeCompare(right.fileName, undefined, { sensitivity: 'base' }));
-
-    const parentDir = normalizedDir.includes('/') ? normalizedDir.split('/').slice(0, -1).join('/') : '';
-    return {
-      currentDir: normalizedDir,
-      parentDir: normalizedDir ? parentDir : null,
-      directories,
-      files,
-    };
+    return this.assetCatalog.getAssetDirectory(relativeDir);
   }
 
   normalizePlaylistDocument(payload, machineId) {
@@ -1201,6 +672,32 @@ class AdServer {
   }
 
   getResolvedPlaylist(machineId) {
+    const device = machineId ? this.discoveredDevices.get(machineId) || { machineId } : null;
+    const activeRule = device ? this.schedulerService.evaluateForDevice(device) : null;
+    if (activeRule) {
+      if (activeRule.action === 'standby') {
+        return {
+          machineId: machineId || null,
+          updatedAt: activeRule.updatedAt || new Date().toISOString(),
+          mode: 'loop',
+          items: [],
+          scheduleStandby: true,
+          scheduleId: activeRule.id,
+          scheduleName: activeRule.name,
+        };
+      }
+      if (Array.isArray(activeRule.items) && activeRule.items.length) {
+        return {
+          machineId: machineId || null,
+          updatedAt: activeRule.updatedAt || new Date().toISOString(),
+          mode: activeRule.mode || 'loop',
+          items: activeRule.items.map((item) => this.normalizePlaylistItem(item, machineId)),
+          scheduleId: activeRule.id,
+          scheduleName: activeRule.name,
+        };
+      }
+    }
+
     const globalPlaylist = JSON.parse(fs.readFileSync(PLAYLIST_PATH, 'utf8'));
     const devicePlaylists = this.loadDevicePlaylists();
     const selected = machineId && devicePlaylists[machineId] ? devicePlaylists[machineId] : globalPlaylist;
@@ -1211,6 +708,23 @@ class AdServer {
       mode: selected.mode || 'loop',
       items: (selected.items || []).map((item) => this.normalizePlaylistItem(item, machineId)),
     };
+  }
+
+  reconcileSchedulesForConnectedClients() {
+    for (const [machineId, ws] of this.clients.entries()) {
+      if (!this.approvedDevices.has(machineId) || !ws || ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      const device = this.discoveredDevices.get(machineId) || { machineId };
+      const activeRule = this.schedulerService.evaluateForDevice(device);
+      const nextScheduleId = activeRule ? activeRule.id : null;
+      const prevScheduleId = this.deviceScheduleStates.get(machineId) || null;
+      if (nextScheduleId !== prevScheduleId) {
+        this.deviceScheduleStates.set(machineId, nextScheduleId);
+        const resolved = this.getResolvedPlaylist(machineId);
+        this.sendCommand(ws, 'SET_PLAYLIST', { ...resolved, applyStrategy: 'immediate' });
+      }
+    }
   }
 
   matchInstallerForSoftware(softwareName, machineId) {
@@ -1349,7 +863,20 @@ class AdServer {
   updateDevice(machineId, patch) {
     const previous = this.discoveredDevices.get(machineId) || { machineId };
     this.discoveredDevices.set(machineId, { ...previous, ...patch });
+    this.deviceRegistry.saveDevices(this.discoveredDevices);
     this.writeDiagnosticsSnapshot('device-update');
+  }
+
+  setDeviceGroups(machineId, groups) {
+    const updated = this.deviceRegistry.setDeviceGroups(this.discoveredDevices, machineId, groups);
+    if (updated) {
+      this.broadcastToAdmin({
+        type: 'DEVICE_PATCH',
+        machineId,
+        patch: { groups: updated.groups },
+      });
+    }
+    return updated;
   }
 
   revokeClientSession(machineId, reason = 'revoked') {
@@ -1451,9 +978,27 @@ class AdServer {
     });
 
     log.info(`WebSocket server listening on 0.0.0.0:${WS_PORT}`);
+    this.scheduleTimer = setInterval(() => {
+      try {
+        this.reconcileSchedulesForConnectedClients();
+      } catch (error) {
+        log.warn('Schedule reconciliation failed', error);
+      }
+    }, 30000);
   }
 
   stop() {
+    if (this.scheduleTimer) {
+      clearInterval(this.scheduleTimer);
+      this.scheduleTimer = null;
+    }
+    try {
+      if (typeof this.stopUdpDiscovery === 'function') {
+        this.stopUdpDiscovery();
+      }
+    } catch (error) {
+      log.warn('Failed to stop UDP beacon timer', error);
+    }
     for (const ws of this.clients.values()) {
       try {
         ws.close();

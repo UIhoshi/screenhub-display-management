@@ -1,5 +1,11 @@
 ﻿const WebSocket = require('ws');
-const { isValidToken } = require('../utils/auth');
+const {
+  SESSION_COOKIE_NAME,
+  createSessionToken,
+  isAuthorizedAdminRequest,
+  isLoopbackRequest,
+  isValidToken,
+} = require('../utils/auth');
 
 function registerSystemRoutes(server, options) {
   const {
@@ -51,12 +57,49 @@ function registerSystemRoutes(server, options) {
   app.post('/api/client/hello', handleClientHello);
 
   app.get('/api/client/playlist', (req, res) => {
-    res.json(server.getResolvedPlaylist(req.query.machineId));
+    const machineId = String(req.query.machineId || '').trim();
+    const providedFingerprint = req.get('x-client-fingerprint');
+    if (machineId) {
+      if (providedFingerprint && !isValidToken(providedFingerprint, server.createFingerprint(machineId))) {
+        res.status(403).json({ success: false, error: 'Invalid client fingerprint' });
+        return;
+      }
+      if (!server.approvedDevices.has(machineId)) {
+        res.status(403).json({ success: false, error: 'Device is not approved' });
+        return;
+      }
+    }
+    res.json(server.getResolvedPlaylist(machineId || undefined));
+  });
+
+  app.get('/api/auth/session', (req, res) => {
+    res.json({
+      authenticated: isAuthorizedAdminRequest(req, server.adminToken),
+      loopback: isLoopbackRequest(req),
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const token = req.body?.adminToken;
+    if (!isValidToken(token, server.adminToken)) {
+      res.status(401).json({ success: false, error: 'Invalid admin token' });
+      return;
+    }
+    res.cookie(SESSION_COOKIE_NAME, createSessionToken(server.adminToken), {
+      httpOnly: true,
+      sameSite: 'strict',
+      path: '/',
+    });
+    res.json({ success: true });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+    res.json({ success: true });
   });
 
   app.use('/api', (req, res, next) => {
-    const token = req.get('x-admin-token');
-    if (!isValidToken(token, server.adminToken)) {
+    if (!isAuthorizedAdminRequest(req, server.adminToken)) {
       res.status(401).json({ success: false, error: 'Unauthorized' });
       return;
     }
@@ -72,6 +115,27 @@ function registerSystemRoutes(server, options) {
       approvedDevices: Array.from(server.approvedDevices),
       pairingKeyHint: `${server.pairingKey.slice(0, 4)}***`,
       authRequired: true,
+    });
+  });
+
+  app.get('/api/client-config/export', (_req, res) => {
+    const serverIp = server.getPreferredServerIp();
+    const envLines = [
+      `AD_SERVER_FIXED_IP=${serverIp}:${httpPort}`,
+      `AD_SERVER_HTTP_PORT=${httpPort}`,
+      `AD_SERVER_WS_PORT=${wsPort}`,
+      `AD_SERVER_UDP_PORT=${udpPort}`,
+      `AD_PAIRING_KEY=${server.pairingKey}`,
+    ];
+    res.json({
+      envText: `${envLines.join('\n')}\n`,
+      config: {
+        serverIp,
+        httpPort,
+        wsPort,
+        udpPort,
+        pairingKey: server.pairingKey,
+      },
     });
   });
 

@@ -16,10 +16,28 @@
   Sleep 1500
 !macroend
 
+!macro ensureClientFirewallRules
+  DetailPrint "Ensuring Windows Firewall rules for ScreenHub Client"
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="ScreenHub Client UDP 8888"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="ScreenHub Client UDP 8888" dir=in action=allow protocol=UDP localport=8888'
+  Pop $0
+!macroend
+
+!macro removeClientFirewallRules
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="ScreenHub Client UDP 8888"'
+  Pop $0
+!macroend
+
 !macro customInit
   !insertmacro terminateLegacyClientArtifacts
 !macroend
 
+!macro customInstall
+  !insertmacro ensureClientFirewallRules
+!macroend
+
 !macro customUnInstall
   !insertmacro terminateLegacyClientArtifacts
+  !insertmacro removeClientFirewallRules
 !macroend

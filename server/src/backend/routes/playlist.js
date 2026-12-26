@@ -31,10 +31,15 @@
   });
 
   app.post('/api/playlist/dispatch', async (req, res) => {
-    const { machineIds = [], mode = 'loop', items = [] } = req.body || {};
-    const uniqueMachineIds = Array.from(new Set((Array.isArray(machineIds) ? machineIds : []).filter(Boolean)));
+    const { machineIds = [], group = '', mode = 'loop', items = [] } = req.body || {};
+    const groupTargets = group
+      ? Array.from(server.discoveredDevices.values())
+        .filter((d) => Array.isArray(d.groups) && d.groups.includes(String(group).trim()))
+        .map((d) => d.machineId)
+      : [];
+    const uniqueMachineIds = Array.from(new Set([...(Array.isArray(machineIds) ? machineIds : []), ...groupTargets].filter(Boolean)));
     if (!uniqueMachineIds.length) {
-      res.status(400).json({ success: false, error: 'machineIds is required' });
+      res.status(400).json({ success: false, error: 'machineIds or matching group is required' });
       return;
     }
 
@@ -63,6 +68,30 @@
     }
 
     res.json({ success: true, results });
+  });
+
+  app.get('/api/schedules', (_req, res) => {
+    res.json(server.schedulerService.loadSchedules());
+  });
+
+  app.post('/api/schedules', (req, res) => {
+    try {
+      const rule = server.schedulerService.upsertSchedule(req.body || {});
+      server.reconcileSchedulesForConnectedClients();
+      res.json({ success: true, schedule: rule });
+    } catch (error) {
+      res.status(400).json({ success: false, error: error.message });
+    }
+  });
+
+  app.delete('/api/schedules/:id', (req, res) => {
+    const deleted = server.schedulerService.deleteSchedule(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ success: false, error: 'Schedule not found' });
+      return;
+    }
+    server.reconcileSchedulesForConnectedClients();
+    res.json({ success: true });
   });
 }
 

@@ -1,6 +1,6 @@
 ﻿const WebSocket = require('ws');
 const log = require('electron-log');
-const { isValidToken } = require('./utils/auth');
+const { isValidAdminSessionCookie, isValidToken } = require('./utils/auth');
 
 const WS_PING_INTERVAL_MS = Number(process.env.AD_WS_PING_INTERVAL_MS || 15000);
 const WS_PING_TIMEOUT_MS = Number(process.env.AD_WS_PING_TIMEOUT_MS || 30000);
@@ -44,7 +44,7 @@ function registerWebSocketGateway(server) {
     }
   }, WS_PING_INTERVAL_MS);
 
-  server.wss.on('connection', (ws) => {
+  server.wss.on('connection', (ws, req) => {
     let currentMachineId = null;
     let isAdminClient = false;
     ws.__adLastPongAt = Date.now();
@@ -60,7 +60,9 @@ function registerWebSocketGateway(server) {
         const payload = JSON.parse(message.toString());
 
         if (payload.type === 'REGISTER_ADMIN') {
-          if (!isValidToken(payload.adminToken, server.adminToken)) {
+          const validHeaderToken = isValidToken(payload.adminToken, server.adminToken);
+          const validSessionCookie = isValidAdminSessionCookie(req?.headers?.cookie, server.adminToken);
+          if (!validHeaderToken && !validSessionCookie) {
             ws.send(JSON.stringify({ type: 'ADMIN_AUTH_REJECTED' }));
             ws.close();
             return;
@@ -76,7 +78,12 @@ function registerWebSocketGateway(server) {
           const approved = server.approvedDevices.has(machineId);
           const expectedFingerprint = server.createFingerprint(machineId);
 
-          if (!machineId || pairingKey !== server.pairingKey || fingerprint !== expectedFingerprint || !approved) {
+          if (
+            !machineId
+            || !isValidToken(pairingKey, server.pairingKey)
+            || !isValidToken(fingerprint, expectedFingerprint)
+            || !approved
+          ) {
             ws.send(JSON.stringify({ type: 'AUTH_REJECTED' }));
             ws.close();
             return;
@@ -212,8 +219,13 @@ function registerWebSocketGateway(server) {
           return;
         }
 
-        if (payload.type === 'ENV_REPORT') {
-          const report = payload.report || {};
+        if (payload.type === 'ENV_REPORT' || payload.type === 'ENV_STATUS') {
+          const report = payload.type === 'ENV_STATUS'
+            ? {
+              softwareName: payload.softwareName || 'VLC',
+              installed: Boolean(payload.installed),
+            }
+            : (payload.report || {});
           server.updateDevice(currentMachineId, {
             envReports: {
               ...((server.discoveredDevices.get(currentMachineId) || {}).envReports || {}),
